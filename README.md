@@ -110,3 +110,7 @@ The fault detection sets the lock, which holds the stop circuit open, in three c
 - Current still flows 10 s after a stop.
 
 While the lock is on, the door does not react to remote controls and push buttons either. The lock and the reason survive a restart. Releasing the lock acknowledges the fault. The `fault_detection` switch turns the detection off; without this entity there is no detection.
+
+## License
+
+[Apache License 2.0](LICENSE)
