@@ -27,6 +27,10 @@ static constexpr uint32_t POSITION_INTERVAL_MS = 500;
 static constexpr float HYSTERESIS = 0.7f;
 // A run that ends without an own stop this close to the end counts as reaching the end.
 static constexpr float END_CAPTURE_RANGE = 0.15f;
+// This close to 0 % or 100 %, a motor that does not start towards the end is already there.
+static constexpr float AT_END_RANGE = 0.015f;
+// Position stored while the motor runs, like the MO715 after power-up.
+static constexpr float POSITION_UNKNOWN = 0.5f;
 // Without a new measurement window the measurement counts as failed.
 static constexpr uint32_t MEASUREMENT_TIMEOUT_MS = 1000;
 // Discard measurement windows after startup until CT_BIAS has settled.
@@ -269,11 +273,12 @@ void Mo715Cover::setup() {
   if (restore.has_value()) {
     restore->apply(this);
   } else {
-    this->position = 0.5f;  // unknown, like the MO715 after power-up
+    this->position = POSITION_UNKNOWN;
   }
   this->travel_ = this->travel_from_position_(this->position);
-  // The door may have moved during the reboot: a stored end position is not confirmed.
-  this->update_position_();
+  // A stored end position is confirmed: motor_on_ invalidates it before the door leaves it.
+  if (this->position != cover::COVER_CLOSED && this->position != cover::COVER_OPEN)
+    this->update_position_();
   this->current_operation = cover::COVER_OPERATION_IDLE;
   const uint32_t now = millis();
   this->setup_ms_ = now;
@@ -570,6 +575,11 @@ void Mo715Cover::motor_on_(Direction d, uint32_t now) {
     this->motor_close_sensor_->publish_state(d == DIR_CLOSE);
   ESP_LOGI(TAG, "Motor running %s", direction_text(d));
   this->publish_(false);
+  // After a power failure during the run the old position must not come back.
+  cover::CoverRestoreState unknown{};
+  unknown.position = POSITION_UNKNOWN;
+  this->rtc_.save(&unknown);
+  global_preferences->sync();
 
   if (this->cal_step_ != CAL_OFF) {
     const Direction expected = this->cal_step_ == CAL_OPEN ? DIR_OPEN : DIR_CLOSE;
@@ -628,6 +638,7 @@ void Mo715Cover::motor_off_(uint32_t now) {
     }
   }
   this->publish_(true);
+  global_preferences->sync();
 }
 
 void Mo715Cover::evaluate_window_(uint32_t now) {
@@ -789,8 +800,19 @@ void Mo715Cover::loop() {
       this->calibration_step_done_(0);
     } else {
       ESP_LOGW(TAG, "No motor current after pulse %s", direction_text(d));
-      if (this->cal_step_ != CAL_OFF)
+      const bool at_end =
+          d == DIR_OPEN ? this->position > 1.0f - AT_END_RANGE : this->position < AT_END_RANGE;
+      // Only without a stop since the pulse and with a working current measurement
+      const bool stopped = this->bs_open_ || now - this->bs_released_ms_ <= now - this->command_ms_;
+      if (this->cal_step_ != CAL_OFF) {
         this->abort_calibration_("no motor current after the pulse");
+      } else if (at_end && !stopped && now - this->last_measurement_ms_ <= MEASUREMENT_TIMEOUT_MS) {
+        ESP_LOGI(TAG, "Limit switch %s is open, end position confirmed", direction_text(d));
+        this->travel_ = d == DIR_OPEN ? 1.0f : 0.0f;
+        this->position = d == DIR_OPEN ? cover::COVER_OPEN : cover::COVER_CLOSED;
+        this->publish_(true);
+        global_preferences->sync();
+      }
     }
   }
 

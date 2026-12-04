@@ -30,7 +30,7 @@ esp32:
     type: esp-idf
 
 external_components:
-  - source: github://Julian0021/esphome-mo715@v1.0.0
+  - source: github://Julian0021/esphome-mo715@v1.0.1
     components: [mo715]
 
 cover:
