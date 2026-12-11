@@ -26,7 +26,10 @@ static constexpr uint32_t POSITION_INTERVAL_MS = 500;
 // Falling threshold of the motor detection relative to the rising one.
 static constexpr float HYSTERESIS = 0.7f;
 // A run that ends without an own stop this close to the end counts as reaching the end.
-static constexpr float END_CAPTURE_RANGE = 0.15f;
+// Calibrated: measured on three doors, the computed travel missed the end by at most 0.93 %.
+// Uncalibrated, the travel times from the YAML may be far off.
+static constexpr float END_CAPTURE_RANGE = 0.05f;
+static constexpr float END_CAPTURE_RANGE_UNCALIBRATED = 0.15f;
 // This close to 0 % or 100 %, a motor that does not start towards the end is already there.
 static constexpr float AT_END_RANGE = 0.015f;
 // Position stored while the motor runs, like the MO715 after power-up.
@@ -40,9 +43,14 @@ static constexpr uint32_t SETTLING_TIME_MS = 1000;
 static constexpr uint32_t MO715_RUN_TIME_MS = 90000;
 // Margin for the delayed start and the timer tolerance of the MO715.
 static constexpr uint32_t RUN_TIME_MARGIN_MS = 5000;
+// When the 24 V supply fails, the motor stops at once and its current ends like at the
+// limit switch. The HAT keeps running on its buffer capacitor for up to 9 s (simulated with
+// 15 mA at 3.3 V). End positions and calibration values from a run that ended without an
+// own stop are only stored once the HAT has outlived this time.
+static constexpr uint32_t HOLDUP_MS = 20000;
 // Calibration: the motor must stand still this long after a run before it counts as
-// an end position (pause before the short reversal 200 ms, short reversal 1000 ms).
-static constexpr uint32_t CAL_SETTLE_MS = 2000;
+// an end position (short reversal within 1.2 s, supply failure see HOLDUP_MS).
+static constexpr uint32_t CAL_SETTLE_MS = HOLDUP_MS;
 static constexpr uint32_t CAL_MIN_MS = 2000;
 static constexpr uint32_t CAL_MAX_MS = 88000;
 // Preference version tag. Keep the value so stored calibrations stay valid.
@@ -305,6 +313,14 @@ void Mo715Cover::setup() {
   this->publish_fault_();
 }
 
+void Mo715Cover::on_safe_shutdown() {
+  // Planned restart (OTA, restart button): the supply is there, store the end position.
+  if (this->end_unsaved_) {
+    this->end_unsaved_ = false;
+    this->publish_(true);
+  }
+}
+
 void Mo715Cover::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "MO715-HAT:\n"
@@ -456,23 +472,20 @@ void Mo715Cover::abort_calibration_(const char *reason) {
 void Mo715Cover::calibration_step_done_(uint32_t duration_ms) {
   switch (this->cal_step_) {
     case CAL_CLOSE1:
-      this->travel_ = 0.0f;
-      this->position = cover::COVER_CLOSED;
+      this->set_end_(DIR_CLOSE, millis());
       this->cal_step_ = CAL_OPEN;
       this->publish_calibration_("2/3: opening, measuring travel time OPEN");
       this->move_(DIR_OPEN, {});
       break;
     case CAL_OPEN:
-      this->travel_ = 1.0f;
-      this->position = cover::COVER_OPEN;
+      this->set_end_(DIR_OPEN, millis());
       this->cal_open_ms_ = duration_ms;
       this->cal_step_ = CAL_CLOSE2;
       this->publish_calibration_("3/3: closing, measuring travel time CLOSE");
       this->move_(DIR_CLOSE, {});
       break;
     case CAL_CLOSE2: {
-      this->travel_ = 0.0f;
-      this->position = cover::COVER_CLOSED;
+      this->set_end_(DIR_CLOSE, millis());
       CalibrationValues c{this->cal_open_ms_, duration_ms};
       this->travel_open_ms_ = c.open_ms;
       this->travel_close_ms_ = c.close_ms;
@@ -575,7 +588,8 @@ void Mo715Cover::motor_on_(Direction d, uint32_t now) {
     this->motor_close_sensor_->publish_state(d == DIR_CLOSE);
   ESP_LOGI(TAG, "Motor running %s", direction_text(d));
   this->publish_(false);
-  // After a power failure during the run the old position must not come back.
+  // After a restart during the run the old position must not come back.
+  this->end_unsaved_ = false;
   cover::CoverRestoreState unknown{};
   unknown.position = POSITION_UNKNOWN;
   this->rtc_.save(&unknown);
@@ -601,14 +615,18 @@ void Mo715Cover::motor_off_(uint32_t now) {
   // End position from the motor current: the current ends without an own stop, and the
   // run time matches the calibrated travel time. Then the limit switch in the motor has
   // cut off. 0 % and 100 % only stand for end positions confirmed this way.
-  if (!this->stopped_by_bs_ && !this->lock_ && d == DIR_OPEN && this->travel_ >= 1.0f - END_CAPTURE_RANGE) {
-    this->travel_ = 1.0f;
-    this->position = cover::COVER_OPEN;
-  } else if (!this->stopped_by_bs_ && !this->lock_ && d == DIR_CLOSE && this->travel_ <= END_CAPTURE_RANGE) {
-    this->travel_ = 0.0f;
-    this->position = cover::COVER_CLOSED;
-  } else {
-    this->update_position_();
+  const bool ended_by_itself = !this->stopped_by_bs_ && !this->lock_;
+  const float range = this->calibrated_ ? END_CAPTURE_RANGE : END_CAPTURE_RANGE_UNCALIBRATED;
+  const bool at_open = ended_by_itself && d == DIR_OPEN && this->travel_ >= 1.0f - range;
+  const bool at_closed = ended_by_itself && d == DIR_CLOSE && this->travel_ <= range;
+  this->update_position_();
+  if (at_open || at_closed) {
+    // A supply failure ends the current the same way. Until the HAT has outlived it,
+    // the position from the run time stays in flash.
+    cover::CoverRestoreState run_time{};
+    run_time.position = this->position;
+    this->rtc_.save(&run_time);
+    this->set_end_(at_open ? DIR_OPEN : DIR_CLOSE, now);
   }
   this->current_operation = cover::COVER_OPERATION_IDLE;
   if (this->motor_open_sensor_ != nullptr)
@@ -686,6 +704,14 @@ float Mo715Cover::travel_from_position_(float position) const {
   return slats + x * (1.0f - slats);
 }
 
+void Mo715Cover::set_end_(Direction d, uint32_t now) {
+  this->travel_ = d == DIR_OPEN ? 1.0f : 0.0f;
+  this->position = d == DIR_OPEN ? cover::COVER_OPEN : cover::COVER_CLOSED;
+  // Stored only after HOLDUP_MS, so that a supply failure leaves no end position behind.
+  this->end_unsaved_ = true;
+  this->end_detected_ms_ = now;
+}
+
 void Mo715Cover::update_position_() {
   // While the slats unfold or fold, the bottom edge stays on the floor: 1 %.
   // 0 % and 100 % are reserved for confirmed end positions.
@@ -696,7 +722,7 @@ void Mo715Cover::update_position_() {
 
 void Mo715Cover::publish_(bool save) {
   this->last_publish_ms_ = millis();
-  this->publish_state(save);
+  this->publish_state(save && !this->end_unsaved_);
   const bool idle = !this->motor_running_;
   if (this->limit_open_sensor_ != nullptr)
     this->limit_open_sensor_->publish_state(idle && this->position == cover::COVER_OPEN);
@@ -808,12 +834,17 @@ void Mo715Cover::loop() {
         this->abort_calibration_("no motor current after the pulse");
       } else if (at_end && !stopped && now - this->last_measurement_ms_ <= MEASUREMENT_TIMEOUT_MS) {
         ESP_LOGI(TAG, "Limit switch %s is open, end position confirmed", direction_text(d));
-        this->travel_ = d == DIR_OPEN ? 1.0f : 0.0f;
-        this->position = d == DIR_OPEN ? cover::COVER_OPEN : cover::COVER_CLOSED;
-        this->publish_(true);
-        global_preferences->sync();
+        this->set_end_(d, now);
+        this->publish_(false);
       }
     }
+  }
+
+  // The HAT has outlived a possible supply failure: store the end position.
+  if (this->end_unsaved_ && now - this->end_detected_ms_ >= HOLDUP_MS) {
+    this->end_unsaved_ = false;
+    this->publish_(true);
+    global_preferences->sync();
   }
 
   // Calibration: accept the end position after the settling time.

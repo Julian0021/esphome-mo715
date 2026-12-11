@@ -109,6 +109,7 @@ class Mo715Cover : public cover::Cover, public Component {
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void on_safe_shutdown() override;
   float get_setup_priority() const override { return setup_priority::HARDWARE; }
   cover::CoverTraits get_traits() override;
 
@@ -155,6 +156,7 @@ class Mo715Cover : public cover::Cover, public Component {
   float slat_share_() const;
   float travel_from_position_(float position) const;
   void update_position_();
+  void set_end_(Direction d, uint32_t now);
   bool mo715_in_run_time_(uint32_t now) const;
   void abort_calibration_(const char *reason);
   void calibration_step_done_(uint32_t duration_ms);
@@ -190,6 +192,9 @@ class Mo715Cover : public cover::Cover, public Component {
   uint32_t motor_start_ms_{0};
   uint32_t motor_off_ms_{0};
   bool stopped_by_bs_{false};
+  // A detected end position that is not stored yet (see HOLDUP_MS).
+  bool end_unsaved_{false};
+  uint32_t end_detected_ms_{0};
   Direction pending_{DIR_NONE};
   uint32_t pending_ms_{0};
   Direction command_{DIR_NONE};

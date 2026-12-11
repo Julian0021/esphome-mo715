@@ -99,6 +99,10 @@ button:
 
 The calibration button runs the door CLOSE, OPEN and CLOSE between the limit switches and stores the travel times in flash. The door moves over its full height, so keep it in sight.
 
+A run that ends without an own stop counts as reaching the end when the computed travel lies within 5 % of it, or 15 % before the calibration. On three calibrated doors it missed the end by at most 0.93 %.
+
+If the 24 V supply fails, the motor stops at once while the board keeps running on its buffer capacitor for up to 9 s. Its current then ends as it does at the limit switch. The component therefore stores an end position only 20 s after detecting it, and a calibration step counts only after the motor has stood still for 20 s.
+
 The position also depends on `SLAT_LEAD_MS` and `OPENING_CURVE_K` in [mo715.h](components/mo715/mo715.h). They were measured on one type of door (3.5 m high, slats that unfold before the door lifts). Other doors need their own values.
 
 ## Fault detection
